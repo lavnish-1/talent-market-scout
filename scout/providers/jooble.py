@@ -30,6 +30,10 @@ from scout import config
 # Circuit breaker: after a bot-screen failure, stop calling for a while. Hammering
 # a blocked endpoint wastes the user's time and can extend the block.
 _blocked_until = 0.0
+
+# How many answers came from the network vs the on-disk cache in this process.
+# Saved samples report this, so a replayed run is never passed off as a live one.
+STATS = {"live": 0, "cache": 0}
 BLOCK_COOLDOWN_SECONDS = 120.0
 
 
@@ -52,6 +56,7 @@ def search_raw(keywords: str, location: str, page: int = 1, use_cache: bool = Tr
     """Return Jooble's raw JSON for one query page (from cache if we have it)."""
     cache_file = _cache_file(keywords, location, page)
     if use_cache and cache_file.exists():
+        STATS["cache"] += 1
         return json.loads(cache_file.read_text(encoding="utf-8"))
 
     global _blocked_until
@@ -80,6 +85,7 @@ def search_raw(keywords: str, location: str, page: int = 1, use_cache: bool = Tr
                     raise JobsAPIError("Jooble returned invalid JSON") from None
                 cache_file.parent.mkdir(parents=True, exist_ok=True)
                 cache_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                STATS["live"] += 1
                 return data
             if resp.status_code in (429, 500, 502, 503, 504):
                 last_problem = f"HTTP {resp.status_code}"

@@ -1,14 +1,18 @@
-"""The Talent Market Scout graph (Day 1: intake -> clarify -> plan -> fetch).
+"""The Talent Market Scout graph.
 
     START -> intake -> check_clarity --(unclear)--> ask_user --+
                            |  ^------------------------------+  (loop, capped)
-                           +--(clear)--> plan_search -> fetch_postings
-                                                          |
-                                   (too few, retries left) +--> broaden --+
-                                                          |               |
-                                                          |<--------------+
-                                   (enough, or retries used up)
-                                                          +--> analyse_placeholder -> END
+                           +--(clear)--> plan_search -> fetch_postings -> count_relevant
+                                                          ^                    |
+                                   (too few, retries left)|                    |
+                                              broaden <---+--------------------+
+                                   (enough, or retries used up)                |
+                                                                               v
+                       prepare_analysis --Send per batch--> extract_batch (parallel)
+                              |                                      |
+                              +------(nothing to analyse)-----> write_brief <-+
+                                                                     |
+                                                                    END
 
 Routing decisions live in conditional edges (route_after_clarity and
 route_after_fetch), not inside nodes, so they are visible in the graph.
@@ -22,10 +26,18 @@ import re
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
+from langgraph.types import Send, interrupt
 
-from scout import config
-from scout.schemas import ClarityCheck, SearchPlan
+from scout import analysis, config
+from scout.schemas import (
+    BatchExtraction,
+    BriefDraft,
+    ClarityCheck,
+    Insight,
+    Recommendation,
+    SearchPlan,
+    TalentBrief,
+)
 from scout.state import ScoutState
 from scout.tools import search_jobs
 
@@ -51,6 +63,26 @@ string suitable for a job search API, and sensible search settings."""
 FETCH_SYSTEM = """You gather job postings with the search_jobs tool.
 Call search_jobs once for each title variant in the plan, using the plan's
 location, and read pages 1..plan.pages for each. Do not invent results."""
+
+EXTRACT_SYSTEM = """You read job postings for a recruiting analyst. For EACH posting
+return its id and what its TEXT says: up to 8 concrete skills, tools or technologies
+named in the title or snippet, seniority only if the title states it, and work mode
+only if the text states it. Never guess or add skills the text does not mention.
+Return every id you were given exactly once."""
+
+BRIEF_SYSTEM = """You write a talent market brief for a hiring manager from a FACTS TABLE
+computed from real job postings. Rules:
+- Use only facts in the table. Each insight must copy one fact_id exactly.
+- Do not state any number yourself, except by quoting a figure that appears in the
+  table. The system attaches the counts and confidence to each insight.
+- Postings are only one signal (no candidate-supply data): keep claims modest.
+- Begin the summary with the scope: how many postings were analysed and the date window
+  (quote them from "scope"). Say plainly what the postings can and cannot tell us.
+- Pick the hiring outlook from the facts only: Favourable, Competitive or Hard to fill,
+  and list the 1-3 fact ids it rests on. If the facts are thin, say so in the rationale;
+  never justify an outlook by pointing at missing data. When every cited fact is thin, say
+  "the evidence is too thin to be sure" and use Competitive as the neutral choice.
+- When you state a share, use the count and out_of figures from the table."""
 
 _STOPWORDS = {"and", "the", "for", "with", "senior", "junior", "lead", "sr", "jr", "intern"}
 
@@ -168,28 +200,49 @@ def build_graph(llm=None, checkpointer=None):
                 for v in plan["title_variants"]
                 for p in range(1, plan["pages"] + 1)
             ]
+        # The model chooses the calls, but the PLAN decides what must be covered:
+        # add any (title, page) the model skipped, so broadening really widens the search.
+        def _key(args):
+            return (str(args.get("keywords", "")).strip().lower(), int(args.get("page", 1) or 1))
+
+        covered = {_key(c.get("args", {})) for c in calls}
+        for v in plan["title_variants"]:
+            for pg in range(1, plan["pages"] + 1):
+                if (v.strip().lower(), pg) not in covered:
+                    calls.append({"name": "search_jobs",
+                                  "args": {"keywords": v, "location": plan["location"], "page": pg}})
         calls = calls[: config.MAX_TOOL_CALLS_PER_FETCH]
 
         new_postings: list[dict] = []
         notes: list[str] = []
+        skipped = 0
         for call in calls:
             args = call.get("args", {})
             try:
                 result = search_jobs.invoke(args)
             except Exception as exc:  # bad arguments from the model, etc.
-                notes.append(f"search_jobs({args}) failed: {type(exc).__name__}")
+                notes.append(f"Search with arguments {args} failed: {type(exc).__name__}")
                 continue
-            if result.get("error"):
-                notes.append(f"search_jobs({args}) error: {result['error']}")
+            what = f"Search '{args.get('keywords')}' in '{args.get('location')}' page {args.get('page', 1)}"
+            if result.get("error") and "cooling down" in result["error"]:
+                skipped += 1  # reported once below, not once per call
+            elif result.get("error"):
+                notes.append(f"{what}: {result['error']}")
             else:
-                notes.append(f"search_jobs({args}) -> {len(result['postings'])} postings")
+                notes.append(f"{what}: {len(result['postings'])} postings")
             new_postings.extend(result.get("postings", []))
 
+        if skipped:
+            notes.append(f"{skipped} further search(es) skipped: Jooble's bot screen was seen moments ago (cooling down).")
         return {"postings": new_postings, "notes": notes}
 
     def count_relevant(state: ScoutState) -> dict:
         plan = state["plan"]
-        n = sum(1 for p in state.get("postings", []) if is_relevant(p, plan))
+        n = sum(
+            1
+            for p in state.get("postings", [])
+            if is_relevant(p, plan) and analysis.is_recent(p, plan["max_age_days"])
+        )
         return {"relevant_count": n}
 
     def broaden(state: ScoutState) -> dict:
@@ -211,12 +264,143 @@ def build_graph(llm=None, checkpointer=None):
             ],
         }
 
-    def analyse_placeholder(state: ScoutState) -> dict:
-        # Day 2 replaces this with batched analysis and the structured brief.
-        note = f"Fetched {len(state.get('postings', []))} unique postings; analysis not built yet."
+    def prepare_analysis(state: ScoutState) -> dict:
+        """Keep relevant, recent postings; give each a stable id; cap the volume."""
+        plan = state["plan"]
+        fetched = state.get("postings", [])
+        relevant = [p for p in fetched if is_relevant(p, plan)]
+        recent = [p for p in relevant if analysis.is_recent(p, plan["max_age_days"])]
+        notes = [
+            f"{len(fetched)} unique postings fetched; {len(fetched) - len(relevant)} dropped as "
+            f"not matching the searched titles; {len(relevant) - len(recent)} dropped as older than "
+            f"{plan['max_age_days']} days; {len(recent)} kept."
+        ]
+        undated = sum(1 for p in recent if analysis.age_in_days(p) is None)
+        if undated:
+            notes.append(f"{undated} kept postings carry no date, so recency could not be checked.")
         if state.get("relevant_count", 0) < config.MIN_RELEVANT_POSTINGS:
-            note += " Continuing with fewer postings than the target after broadening."
-        return {"notes": [note]}
+            notes.append("Continuing with fewer postings than the target after broadening.")
+
+        # Newest first, so any cap keeps the freshest evidence.
+        recent = sorted(recent, key=lambda p: analysis.age_in_days(p) if analysis.age_in_days(p) is not None else 10**6)
+        if len(recent) > config.MAX_ANALYSED:
+            notes.append(f"Capped analysis at the {config.MAX_ANALYSED} newest of {len(recent)} postings.")
+            recent = recent[: config.MAX_ANALYSED]
+        return {"analysis_set": [{**p, "aid": f"p{i}"} for i, p in enumerate(recent)], "notes": notes}
+
+    def extract_batch(payload: dict) -> dict:
+        """Map step: the model READS one batch of postings. Runs in parallel via Send."""
+        batch = payload["batch"]
+        compact = [
+            {"id": p["aid"], "title": p.get("title", ""), "snippet": (p.get("snippet") or "")[:400]}
+            for p in batch
+        ]
+        label = f"batch {payload['batch_no']}/{payload['of']}"
+        last_error = "unknown"
+        for attempt in (1, 2):  # one retry for malformed or failed output
+            try:
+                out: BatchExtraction = llm.with_structured_output(BatchExtraction).invoke(
+                    [SystemMessage(EXTRACT_SYSTEM), HumanMessage(json.dumps(compact))]
+                )
+                items = [e.model_dump() for e in out.postings]
+                return {"extractions": items, "notes": []}
+            except Exception as exc:
+                last_error = type(exc).__name__
+        return {"extractions": [], "notes": [f"Analysis {label} failed after 2 tries ({last_error}); its postings are counted as unread."]}
+
+    def write_brief(state: ScoutState) -> dict:
+        postings = state.get("analysis_set", [])
+        extracted = analysis.clean_extractions(
+            state.get("extractions", []), {p["aid"] for p in postings}
+        )
+        notes: list[str] = []
+        if postings and len(extracted) < len(postings):
+            notes.append(f"The model read {len(extracted)} of {len(postings)} postings; skill figures use the {len(extracted)} read.")
+        facts = analysis.build_facts(postings, extracted)
+
+        draft: BriefDraft | None = None
+        if len(postings) >= config.MIN_TO_ANALYSE and facts:
+            table = {fid: {"label": f["label"], "count": f["count"], "out_of": f["of"]} for fid, f in facts.items()}
+            scope = {"postings_analysed": len(postings), "postings_fetched": len(state.get("postings", [])),
+                     "date_window_days": state["plan"]["max_age_days"]}
+            payload = {"request": state.get("request", {}), "scope": scope, "facts": table}
+            for attempt in (1, 2):
+                try:
+                    draft = llm.with_structured_output(BriefDraft).invoke(
+                        [SystemMessage(BRIEF_SYSTEM), HumanMessage(json.dumps(payload))]
+                    )
+                    break
+                except Exception as exc:
+                    notes.append(f"Brief wording attempt {attempt} failed ({type(exc).__name__}).")
+
+        brief = _assemble_brief(state, postings, facts, draft, notes, extracted)
+        return {"brief": brief.model_dump()}
+
+    def _assemble_brief(state, postings, facts, draft, notes, extracted) -> TalentBrief:
+        total = len(postings)
+        insights: list[Insight] = []
+        if draft is not None:
+            seen = set()
+            for d in draft.insights:
+                f = facts.get(d.fact_id)
+                if f is None or d.fact_id in seen:
+                    notes.append(f"Dropped an insight that cited an unknown or repeated fact ('{d.fact_id}').")
+                    continue
+                seen.add(d.fact_id)
+                insights.append(Insight(statement=d.statement.strip(), confidence=f["confidence"],
+                                        supporting_postings=f["count"], out_of=f["of"]))
+            insights = insights[:6]
+
+        if draft is None or not insights:
+            # Deterministic fallback so a model failure still yields a usable brief.
+            ranked = sorted(facts.items(), key=lambda kv: -kv[1]["count"])[:5]
+            insights = [Insight(statement=f["label"], confidence=f["confidence"],
+                                supporting_postings=f["count"], out_of=f["of"]) for _, f in ranked]
+            if total >= config.MIN_TO_ANALYSE:
+                notes.append("The model's wording was unavailable; insights show the computed facts directly.")
+
+        outlook_conf = None
+        if total < config.MIN_TO_ANALYSE:
+            summary = (f"Only {total} usable postings were found, too few for reliable conclusions. "
+                       "See the run notes for what was tried.")
+            outlook, why, recs = None, "Not enough postings to judge.", []
+        elif draft is None:
+            summary = f"Analysed {total} postings. Wording step unavailable; see the facts below."
+            outlook, why, recs = None, "Not available (wording step failed).", []
+        else:
+            summary, outlook, why = draft.summary.strip(), draft.hiring_outlook, draft.outlook_rationale.strip()
+            cited = [f for f in dict.fromkeys(draft.outlook_fact_ids) if f in facts]
+            if len(cited) < len(set(draft.outlook_fact_ids)):
+                notes.append("Dropped outlook citations of unknown facts.")
+            outlook_conf = analysis.outlook_confidence(total, [facts[f]["confidence"] for f in cited])
+            if not cited:
+                notes.append("The outlook cited no computed fact, so its confidence is Low.")
+            recs = [Recommendation(action=r.action.strip(), rationale=r.rationale.strip())
+                    for r in draft.recommendations[:4]]
+            prose = " ".join([summary, why] + [i.statement for i in insights]
+                             + [r.action + " " + r.rationale for r in recs])
+            odd = analysis.unverified_numbers(
+                prose, facts, {total, len(state.get("postings", [])), state["plan"]["max_age_days"]}
+            )
+            if odd:
+                notes.append("Figures in the prose that do not match any computed fact (check them): "
+                             + ", ".join(sorted(set(odd))))
+            notes.append("Outlook is judged from posting volume and requirements only; no candidate-supply data was available.")
+            notes.append(analysis.coverage_note(postings, extracted))
+
+        from scout.providers import jooble
+
+        if jooble.STATS["live"] or jooble.STATS["cache"]:
+            notes.append(
+                f"Data source: {jooble.STATS['live']} search call(s) answered live by Jooble, "
+                f"{jooble.STATS['cache']} replayed from the local cache of earlier real responses."
+            )
+        run_notes = list(state.get("notes", [])) + notes + [f"Assumption: {a}" for a in state.get("assumptions", [])]
+        return TalentBrief(
+            request=state.get("request", {}), summary=summary, insights=insights, recommendations=recs,
+            hiring_outlook=outlook, outlook_confidence=outlook_conf if outlook else None, outlook_rationale=why,
+            postings_fetched=len(state.get("postings", [])), postings_analysed=total, run_notes=run_notes,
+        )
 
     # --------------------------------------------------------------- routing
     def route_after_clarity(state: ScoutState) -> str:
@@ -225,7 +409,20 @@ def build_graph(llm=None, checkpointer=None):
     def route_after_fetch(state: ScoutState) -> str:
         enough = state.get("relevant_count", 0) >= config.MIN_RELEVANT_POSTINGS
         out_of_retries = state.get("broaden_retries", 0) >= config.MAX_BROADEN_RETRIES
-        return "analyse_placeholder" if (enough or out_of_retries) else "broaden"
+        return "prepare_analysis" if (enough or out_of_retries) else "broaden"
+
+    def route_to_batches(state: ScoutState):
+        """Fan out one extract_batch per batch (map step); or skip straight to the brief."""
+        items = state.get("analysis_set", [])
+        if not items:
+            return "write_brief"
+        # At most BATCH_THRESHOLD postings go in one call; above that, split.
+        size = len(items) if len(items) <= config.BATCH_THRESHOLD else config.BATCH_SIZE
+        batches = [items[i : i + size] for i in range(0, len(items), size)]
+        return [
+            Send("extract_batch", {"batch": b, "batch_no": n, "of": len(batches)})
+            for n, b in enumerate(batches, 1)
+        ]
 
     # ----------------------------------------------------------------- graph
     g = StateGraph(ScoutState)
@@ -236,7 +433,9 @@ def build_graph(llm=None, checkpointer=None):
     g.add_node("fetch_postings", fetch_postings)
     g.add_node("count_relevant", count_relevant)
     g.add_node("broaden", broaden)
-    g.add_node("analyse_placeholder", analyse_placeholder)
+    g.add_node("prepare_analysis", prepare_analysis)
+    g.add_node("extract_batch", extract_batch)
+    g.add_node("write_brief", write_brief)
 
     g.add_edge(START, "intake")
     g.add_edge("intake", "check_clarity")
@@ -249,9 +448,11 @@ def build_graph(llm=None, checkpointer=None):
     g.add_conditional_edges(
         "count_relevant",
         route_after_fetch,
-        {"broaden": "broaden", "analyse_placeholder": "analyse_placeholder"},
+        {"broaden": "broaden", "prepare_analysis": "prepare_analysis"},
     )
     g.add_edge("broaden", "fetch_postings")
-    g.add_edge("analyse_placeholder", END)
+    g.add_conditional_edges("prepare_analysis", route_to_batches, ["extract_batch", "write_brief"])
+    g.add_edge("extract_batch", "write_brief")
+    g.add_edge("write_brief", END)
 
     return g.compile(checkpointer=checkpointer)
