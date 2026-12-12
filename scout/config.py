@@ -11,7 +11,14 @@ MAX_CLARIFY_ROUNDS = 2
 # --- Search and retry loop --------------------------------------------------
 MIN_RELEVANT_POSTINGS = 25   # fewer than this -> broaden the search
 MAX_BROADEN_RETRIES = 2      # the assessment says "at most twice"
-MAX_TOOL_CALLS_PER_FETCH = 6 # cap on how many API calls the model may request
+MAX_TOOL_CALLS_PER_FETCH = 12 # cap on search calls per fetch (4 title variants x 3 pages)
+
+# --- Analysis ---------------------------------------------------------------
+BATCH_THRESHOLD = 200        # more postings than this -> analyse in batches
+BATCH_SIZE = 50              # postings per model call when batching
+MAX_ANALYSED = 400           # hard cap on postings sent to the model (cost guard)
+MIN_TO_ANALYSE = 5           # fewer than this -> an honest 'not enough data' brief
+MIN_PAY_SAMPLES = 3          # no pay median from fewer parseable salaries than this
 
 # --- Jobs API (Jooble) ------------------------------------------------------
 JOOBLE_BASE_URL = os.getenv("JOOBLE_BASE_URL", "https://jooble.org/api")

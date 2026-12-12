@@ -60,6 +60,11 @@ class ScoutState(TypedDict, total=False):
     relevant_count: int            # drives the second routing decision
     broaden_retries: int           # 0, 1 or 2
 
-    # Run notes that end up in the final brief (Day 2).
+    # Analysis (Day 2).
+    analysis_set: list[dict]       # relevant, recent postings, each with an "aid"
+    extractions: Annotated[list[dict], operator.add]  # what the model read, per batch
+    brief: dict                    # the final TalentBrief as a dict
+
+    # Run notes that end up in the final brief.
     assumptions: Annotated[list[str], operator.add]
     notes: Annotated[list[str], operator.add]
