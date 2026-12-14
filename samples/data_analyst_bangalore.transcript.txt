@@ -1,0 +1,3 @@
+Request: role='Data Analyst', location='Bangalore'
+
+No clarifying pause: the request was clear.

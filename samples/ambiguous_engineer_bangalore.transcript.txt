@@ -1,0 +1,7 @@
+Request: role='Engineer', location='Bangalore'
+
+Pause 1:
+  Q: What type of engineering role are you hiring for (e.g., Software Engineer, Civil Engineer, Mechanical Engineer)?
+  Q: What is the desired seniority level (e.g., junior, senior)?
+  A: Data Analyst
+

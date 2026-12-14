@@ -1,0 +1,7 @@
+Request: role='Engineer', location='Karnataka'
+
+Pause 1:
+  Q: What type of engineering role are you looking for, such as Software Engineer or Mechanical Engineer?
+  Q: Which city or specific area in Karnataka should the search target?
+  A: Data Analyst in Bangalore
+
