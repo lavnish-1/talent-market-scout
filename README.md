@@ -48,6 +48,8 @@ Steps in the graph:
 
 ## Setup
 
+Tested with Python 3.14.4 on Windows.
+
 ```bash
 python -m venv .venv
 .venv\Scripts\activate          # Windows. On Mac/Linux: source .venv/bin/activate
@@ -130,4 +132,6 @@ scout/providers/      Jooble client: cache, retries, cleaning
 scout/tools.py        search_jobs, the tool the model can call
 scout/cli.py          pause/resume runner and --save
 tests/                offline tests (27)
+explore_jooble.py     small helper I used to try the Jooble API once
+seed_cache.py         loads a saved real Jooble response into the cache
 ```

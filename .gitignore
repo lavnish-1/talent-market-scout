@@ -8,3 +8,4 @@ explore/
 # Never commit the assessment brief or private study notes
 *.pdf
 DESIGN_NOTES.md
+cache_backup/
