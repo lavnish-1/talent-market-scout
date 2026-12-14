@@ -78,8 +78,12 @@ computed from real job postings. Rules:
 - Postings are only one signal (no candidate-supply data): keep claims modest.
 - Begin the summary with the scope: how many postings were analysed and the date window
   (quote them from "scope"). Say plainly what the postings can and cannot tell us.
+- Prefer insights a hiring manager can act on (skills demanded, seniority, work mode,
+  employer concentration). Do not report trivia.
 - Pick the hiring outlook from the facts only: Favourable, Competitive or Hard to fill,
-  and list the 1-3 fact ids it rests on. If the facts are thin, say so in the rationale;
+  and list the 1-3 fact ids it rests on. Base it on skills, seniority, work mode or employer
+  facts. Employment type ('type:') and pay disclosure ('pay:') say little about how hard a
+  role is to fill, so do not cite them for the outlook. If the facts are thin, say so in the rationale;
   never justify an outlook by pointing at missing data. When every cited fact is thin, say
   "the evidence is too thin to be sure" and use Competitive as the neutral choice.
 - When you state a share, use the count and out_of figures from the table."""
@@ -316,7 +320,16 @@ def build_graph(llm=None, checkpointer=None):
         notes: list[str] = []
         if postings and len(extracted) < len(postings):
             notes.append(f"The model read {len(extracted)} of {len(postings)} postings; skill figures use the {len(extracted)} read.")
-        facts = analysis.build_facts(postings, extracted)
+        all_facts = analysis.build_facts(postings, extracted)
+        # Only well-supported facts go to the writer. Pay disclosure is kept even when
+        # small, because "almost nobody states pay" is itself the finding.
+        facts = {fid: f for fid, f in all_facts.items()
+                 if f["count"] >= config.MIN_FACT_POSTINGS or fid == "pay:disclosed"}
+        if not facts:
+            facts = all_facts
+        elif len(facts) < len(all_facts):
+            notes.append(f"{len(all_facts) - len(facts)} computed fact(s) backed by fewer than "
+                         f"{config.MIN_FACT_POSTINGS} postings were not used as insights.")
 
         draft: BriefDraft | None = None
         if len(postings) >= config.MIN_TO_ANALYSE and facts:
@@ -372,6 +385,11 @@ def build_graph(llm=None, checkpointer=None):
             cited = [f for f in dict.fromkeys(draft.outlook_fact_ids) if f in facts]
             if len(cited) < len(set(draft.outlook_fact_ids)):
                 notes.append("Dropped outlook citations of unknown facts.")
+            weak = [f for f in cited if f.startswith(("type:", "pay:"))]
+            if weak:
+                cited = [f for f in cited if f not in weak]
+                notes.append("Outlook citations of employment-type or pay facts were ignored: "
+                             "they do not show how hard a role is to fill.")
             outlook_conf = analysis.outlook_confidence(total, [facts[f]["confidence"] for f in cited])
             if not cited:
                 notes.append("The outlook cited no computed fact, so its confidence is Low.")

@@ -19,6 +19,7 @@ BATCH_SIZE = 50              # postings per model call when batching
 MAX_ANALYSED = 400           # hard cap on postings sent to the model (cost guard)
 MIN_TO_ANALYSE = 5           # fewer than this -> an honest 'not enough data' brief
 MIN_PAY_SAMPLES = 3          # no pay median from fewer parseable salaries than this
+MIN_FACT_POSTINGS = 3        # a fact backed by fewer postings is not offered to the brief writer
 
 # --- Jobs API (Jooble) ------------------------------------------------------
 JOOBLE_BASE_URL = os.getenv("JOOBLE_BASE_URL", "https://jooble.org/api")

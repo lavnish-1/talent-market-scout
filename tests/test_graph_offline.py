@@ -129,7 +129,7 @@ def fake_api(monkeypatch):
         n = state["per_call"]
         jobs = [
             {"id": f"{keywords}-{page}-{i}", "title": f"{keywords} {i}", "company": f"Co{i}",
-             "location": location, "snippet": "<b>SQL</b> &amp; Excel", "salary": "",
+             "location": location, "snippet": "<b>SQL</b> &amp; Excel", "salary": "", "type": "Full-time",
              "updated": state.get("updated", "")}
             for i in range(n)
         ]
@@ -449,3 +449,38 @@ def test_date_window_in_the_summary_is_not_flagged_as_an_unverified_number(fake_
                         location="Bangalore, India", max_age_days=45)
     _, _, result = run(FakeLLM([clear()], [plan45], CALLS, writer=_Writer(draft)))
     assert not any("do not match any computed fact" in n for n in result["brief"]["run_notes"])
+
+
+class _CapturingWriter(_Writer):
+    """Remembers what the brief writer was shown."""
+
+    def invoke(self, messages):
+        self.seen = json.loads(messages[-1].content)
+        return super().invoke(messages)
+
+
+def test_facts_backed_by_fewer_than_three_postings_are_not_offered(fake_api):
+    # In the fake data each employer 'Co<i>' appears in exactly 2 postings: trivia, not an insight.
+    draft = good_draft(insights=[DraftInsight(fact_id="skill:sql", statement="SQL leads."),
+                                 DraftInsight(fact_id="company:co0", statement="Co0 hires.")])
+    writer = _CapturingWriter(draft)
+    _, _, result = run(FakeLLM([clear()], [PLAN], CALLS, writer=writer))
+    offered = writer.seen["facts"]
+    assert "skill:sql" in offered and not any(f.startswith("company:") for f in offered)
+    brief = result["brief"]
+    assert [i["statement"] for i in brief["insights"]] == ["SQL leads."]  # the thin one was dropped
+    assert any("fewer than 3 postings were not used" in n for n in brief["run_notes"])
+
+
+def test_outlook_cannot_rest_on_employment_type_or_pay_facts(fake_api):
+    draft = good_draft(outlook_fact_ids=["type:full-time"], outlook_rationale="Most roles are full-time.")
+    _, _, result = run(FakeLLM([clear()], [PLAN], CALLS, writer=_Writer(draft)))
+    brief = result["brief"]
+    assert any("employment-type or pay facts were ignored" in n for n in brief["run_notes"])
+    assert brief["outlook_confidence"] == "Low"  # nothing legitimate left to cite
+
+
+def test_outlook_citing_a_skill_fact_is_kept(fake_api):
+    _, _, result = run(FakeLLM([clear()], [PLAN], CALLS))  # good_draft cites skill:sql
+    assert not any("were ignored" in n for n in result["brief"]["run_notes"])
+    assert result["brief"]["outlook_confidence"] == "High"
